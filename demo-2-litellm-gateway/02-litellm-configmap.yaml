@@ -1,0 +1,46 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: litellm-config
+  namespace: litellm
+data:
+  config.yaml: |
+    model_list:
+      # Primary: Azure OpenAI gpt-4o (via Azure AD token)
+      - model_name: smart-model
+        litellm_params:
+          model: azure/gpt-4o
+          api_base: https://techgym-openai.openai.azure.com/
+          azure_ad_token: os.environ/AZURE_AD_TOKEN
+          api_version: "2024-12-01-preview"
+        model_info:
+          id: azure-gpt4o-primary
+
+      # Fallback: same Azure OpenAI (in prod you'd add a second region/provider)
+      # When you have an Anthropic key, add it as a second model entry here
+      # - model_name: smart-model
+      #   litellm_params:
+      #     model: anthropic/claude-sonnet-4-5-20250514
+      #     api_key: os.environ/ANTHROPIC_API_KEY
+      #   model_info:
+      #     id: anthropic-claude-fallback
+
+    litellm_settings:
+      # Prompt caching — reduces cost on repeated prefixes
+      cache: true
+      cache_params:
+        type: redis
+        host: redis-master.litellm.svc.cluster.local
+        port: 6379
+
+      # Retry on failures
+      num_retries: 2
+      retry_after: 5
+
+      # Observability
+      success_callback: ["prometheus"]
+      failure_callback: ["prometheus"]
+
+    general_settings:
+      master_key: os.environ/LITELLM_MASTER_KEY
+      database_url: os.environ/DATABASE_URL

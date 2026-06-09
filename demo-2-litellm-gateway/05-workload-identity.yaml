@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: litellm-sa
+  namespace: litellm
+  annotations:
+    azure.workload.identity/client-id: "f89c61b5-b75e-46f4-ab95-3071f55cd892"
