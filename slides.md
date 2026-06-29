@@ -2,480 +2,380 @@
 ## Slide 1: Title
 
 ### Slide Content
-- Scaling AI Agents in Production
-- A Senior DevOps Playbook
-- Aviv Kabesa | TechGym DevOps Program
+- Your Service Mesh Doesn't Speak Agent
+- Why LLM + MCP Traffic Needs Its Own Gateway
+- Aviv Kabesa | AgenticAI TechGym
 
 ### Notes
 
 
 ---
-## Slide 2: Meet the agent
+## Slide 2: Hook — Two requests
 
 ### Slide Content
-- Your team shipped a ticket management agent.
-- It reads Jira tickets, summarizes the issue, and suggests action items for on-call.
-- 10 users. Works great.
+- Two POST requests. Both return 200.
 
-### Notes
-Start here. This is real — many teams have built exactly this. A simple agent: reads ticket, calls internal APIs, summarizes, suggests actions. Nothing fancy. Ten users, it works great. Everyone's happy.
-
----
-## Slide 3: Then this happens
-
-### Slide Content
-- VP wants it for the whole R&D org. 500 engineers.
-- "I'll just scale it like any other service."
-
-```yaml
-metrics:
-  - type: Resource
-    resource:
-      name: cpu
-      target:
-        averageUtilization: 70
+```
+LEFT:  POST /api/orders       → 200 OK, 43ms,  $0.00002
+RIGHT: POST /v1/chat/completions → 200 OK, 14s,  47K tokens, $0.38
+                                   12 tool calls, connection held 14s
 ```
 
+- Your nginx access log looks identical. Your bill does not.
+- Uber burned their entire 2026 AI budget by April on Claude Code.
+
 ### Notes
-This is the instinct. And it's wrong. But WHY is it wrong? That's what this entire talk is about. You see a workload that needs to handle more users, so you reach for the tool you know — HPA on CPU. Perfectly reasonable reflex. Let's see what happens.
+Open with shock value. Two requests, side by side. Left: a normal REST call. Right: a single agent turn. Both returned 200. Both logged as one line in your access log. But one cost twenty thousand times more than the other, held the connection for fourteen seconds, and made twelve downstream tool calls. The Uber reference is real — Forbes reported in May 2026 that Uber spent their entire annual AI budget in four months on Claude Code. This isn't hypothetical. If your observability stack can't tell these apart, you have a blind spot.
 
 ---
-## Slide 4: What actually happens at 500 users
+## Slide 3: Why this isn't HTTP (1/2)
 
 ### Slide Content
-- CPU sits at 12%. HPA never fires.
-- Tickets pile up. Agent takes 2 min to respond.
-- One 50-page runbook paste → $4-5 in one request.
-- Agent hallucinates: "restart prod DB."
-- Your autoscaler saw nothing wrong.
+
+| What HTTP proxies assume | What agent traffic does |
+|---|---|
+| **Requests are transactions** — short, stateless, independent | **Requests are sessions** — 5s to 5min, 10-40 tool calls, stateful |
+| **Cost is per-request** — all 200s cost roughly the same | **Cost is per-token** — two 200s can differ by 100x |
+
+- RPS is meaningless. Concurrent sessions is the unit.
+- HTTP-level metrics see bytes, not tokens.
 
 ### Notes
-Four failure modes. None of them visible to CPU or memory metrics. The agent is I/O bound — it's waiting on the LLM, not crunching numbers. The cost is per-token, not per-pod. And the quality problem? There's no metric for that at all. This is the gap we're going to close today.
+Property one: sessions, not transactions. An agent session runs five seconds to five minutes, spawns ten to forty tool calls inside a single logical conversation. Your rate limiter counting requests-per-second is counting the wrong thing. Concurrent sessions is the unit that matters. Property two: cost is per-token, not per-request. A simple question costs two cents. A question with a pasted fifty-page runbook costs thirty-three cents. Both return 200. Both look the same to nginx. Your cost attribution is broken at the proxy layer.
 
 ---
-## Slide 5: About me
+## Slide 4: Why this isn't HTTP (2/2)
 
 ### Slide Content
-- Aviv Kabesa — Cloud Solutions Architect
-- Leading DevOps teams for 3 rounds in TechGym
-- Previous: Kubernetes + AI (KAITO), Monitoring with AI
-- Today: the infrastructure side of AI agents at scale
+
+| What HTTP proxies assume | What agent traffic does |
+|---|---|
+| **Payload is opaque** — proxy doesn't need to read the body | **Payload is the product** — prompt and completion ARE the thing to observe |
+| **Retries are safe** — idempotent by design | **Non-determinism is structural** — same prompt, different run, different cost |
+
+- You need to see prompts, completions, tool I/O, token cost.
+- Retries can produce different actions. Not safe by default.
 
 ### Notes
-I've been running production Kubernetes for several years, recently started dealing with AI workloads at scale, and I want to share what's different about them. Quick disclaimer I want to say upfront: this session is about scaling and infrastructure — how to handle load, cost, and autoscaling for agents. We're NOT covering how to make agents reliable — how to choose the right sources, validate outputs, test for hallucinations, or build trust in agent decisions. That's a separate session in this TechGym round. Today is purely the DevOps and infra side.
+Property three: the payload is the product. In normal HTTP, the proxy treats the body as opaque bytes. In LLM traffic, the prompt and completion are what you need to observe, audit, govern, and debug. You can't troubleshoot a bad agent response without seeing what went in and what came out. Property four: non-determinism is structural. Same prompt, same model, different run — the LLM may pick different tools, generate different outputs, incur different costs. Retries are not inherently safe. If the agent's first attempt said "restart the database" and the retry says "scale to zero," you have a problem. These four properties together mean that L4/L7 proxies are operating at the wrong layer of abstraction for agent traffic.
 
 ---
-## Slide 6: The question for today
+## Slide 5: Why not service mesh
 
 ### Slide Content
-- You know how to scale microservices. How do you scale *this*?
-- What's the bottleneck?
-- What metric do I autoscale on?
-- How do I keep the bill from exploding?
-- How do I know the agent isn't getting dumber?
+- "I already have Istio / Linkerd / an API gateway. Can't I just add a filter?"
+- **Wrong runtime layer.** Service mesh operates at L4/L7 network. AI gateway operates at application semantics — tokens, models, virtual keys, tool calls.
+- **Wrong abstractions.** You need per-model routing, per-key budget enforcement, prompt/response inspection, session-aware tracing. None of these exist in Envoy's filter chain.
 
 ### Notes
-These are the same questions you ask about any workload. The answers are different. That's the whole talk. And let me say it upfront: Alon will go deeper in his session on what agents are, how to skill them, how to build them properly. For today, we're assuming you already HAVE an agent running. Our question is: how do you scale it?
+This is what everyone thinks first, and it's a reasonable instinct. But the service mesh operates at the network layer — it sees TCP connections, HTTP headers, status codes. An AI gateway operates at the application semantics layer — it sees tokens, model names, virtual keys, tool calls, session boundaries. You can't add a budget cap to Envoy's filter chain because Envoy doesn't know what a token is. You can't do session-aware tracing in Istio because Istio doesn't know that twelve HTTP requests belong to one agent conversation. The abstractions are wrong, not the technology.
 
 ---
-## Slide 7: What is an AI agent?
+## Slide 6: agentgateway aside
 
 ### Slide Content
-- Regular service: you write the control flow.
-- AI agent: the LLM decides the control flow.
-- Three pieces: LLM + Tools + Loop
-
-```python
-while True:
-    response = llm(messages, tools=tools)
-    if response.is_final_answer:
-        return response.text
-    result = run_tool(response.tool_name, response.tool_args)
-    messages.append(result)
-
-Tools: get_ticket, search_runbooks, list_recent_incidents
-```
+- **What if I want Envoy for agents?** That's agentgateway.
+- Solo.io lineage (kgateway / Envoy / Ambient Mesh). Rust data plane. xDS control plane (speaks K8s Gateway API).
+- Native protocols: HTTP, gRPC, **MCP**, **A2A**, LLM — not just LLM-as-HTTP.
+- Linux Foundation (Aug 2025). Backers: Microsoft, T-Mobile, Dell, CoreWeave, Akamai.
+- Sub-ms overhead at 10k+ QPS, ~300x memory efficiency vs interpreted alternatives.
+- Composable with LiteLLM — different layers, not competitors.
 
 ### Notes
-Just enough context to frame the scaling discussion. The key difference for DevOps: a microservice has a fixed, deterministic code path. An agent has a non-deterministic control plane — the model decides at runtime how many steps, which tools, and when to stop. That's why it behaves differently under load. The agent is a loop. It calls the LLM, the LLM picks a tool, you execute the tool, feed the result back, repeat. The LLM is a REMOTE function — a slow, expensive API call. The agent is YOUR code wrapping it. For our ticket agent: it reads the ticket, maybe searches the runbook, checks recent incidents for context, then generates a summary plus action items. That's three to six LLM calls per ticket.
+Ninety-second aside. If your mental model is "I want Envoy or Istio but for agents, with MCP and A2A as first-class L7 protocols," agentgateway is exactly that. Built by Solo.io — the same team behind kgateway and Envoy contributions and the Ambient Mesh work in Istio. The data plane is Rust for performance — sub-ms overhead at 10k+ QPS, roughly 300x memory efficiency and 35x throughput versus interpreted alternatives like Python-based gateways. The control plane uses xDS — the same dynamic-config pattern as Istio — and speaks the K8s Gateway API natively. It speaks MCP (Model Context Protocol) and A2A (Agent-to-Agent, Google's protocol) natively at the L7 layer, not just tunneling them over HTTP. Donated to the Linux Foundation in August 2025 with backing from Microsoft, T-Mobile, Dell, CoreWeave, and Akamai. Features your intuition would predict: mTLS everywhere, OAuth 2.1 for MCP, tool-level RBAC, OpenTelemetry+OpenInference traces, and MCP multiplexing (one virtual MCP endpoint aggregating many tool servers). It composes into an "Agent Mesh" with kgateway + Ambient Mesh — a service mesh built around the assumption that the workloads are agents. Important: agentgateway and LiteLLM are complementary, not competing. agentgateway sits at the edge/network layer handling protocol-level routing and mTLS. LiteLLM sits at the application layer handling model routing, virtual keys, and budget enforcement. A mature stack may have both. MCP is the protocol that lets agents discover and call external tools — think of it as a standard API for tool use. A2A is Google's protocol for agent-to-agent communication — one agent delegating subtasks to another. These are emerging standards that traditional proxies don't understand.
 
 ---
-## Slide 8: One ticket, under the hood
-
-### Slide Content
-```
-0.0s  --- LLM call 1 (read ticket)     --- 1.2s
-1.2s  --- Tool: get_ticket()             --- 1.3s
-1.3s  --- LLM call 2 (search runbooks)   --- 2.4s
-2.4s  --- Tool: search_runbooks()        --- 2.6s
-2.6s  --- LLM call 3 (check incidents)   --- 3.5s
-3.5s  --- Tool: list_recent_incidents()  --- 3.7s
-3.7s  --- LLM call 4 (generate summary) --- 4.8s
-```
-
-CPU during all this: 3%
-
-### Notes
-Look at this timeline. THIS is why CPU autoscaling doesn't work. The pod is mostly waiting. Eighty percent of wall-clock time is spent waiting for the LLM to respond. The bottleneck is external — it's the inference endpoint. CPU during all this? Three percent. Your HPA will never fire.
-
----
-## Slide 9: Now multiply by 500 users
-
-### Slide Content
-- Monday morning. 200 tickets arrive in 30 minutes.
-- Each ticket = 4 LLM calls = 800 LLM calls total.
-- Your LLM provider rate limit: 100 requests/minute.
-- The bottleneck isn't your pods. It's the LLM.
-
-### Notes
-This is the fundamental difference from microservices. In a microservice, the bottleneck is usually YOUR code — CPU, memory, DB connections. For an agent, the bottleneck is the slow, expensive, rate-limited external dependency: the model. Monday morning, two hundred tickets hit, and you've blown through your rate limit in under three minutes.
-
----
-## Slide 10: Why adding pods doesn't help (once you hit the rate limit)
-
-### Slide Content
-(Architecture diagram: Microservice scaling vs Agent scaling)
-
-Left panel — Microservice: Users → 3 Pods (CPU 70% each) → Database. Adding pods = linear throughput gain.
-Right panel — Agent: Users → 3 Agent pods (CPU 3% each, waiting) → LLM API (100K TPM limit, rate-limited). Adding pods = same throughput, more waiting. Still capped at provider limit.
-
-### Notes
-This is the key insight. On the left, a normal microservice: you add pods, each pod adds CPU, throughput scales linearly. Three pods give you three times the capacity. HPA works exactly as designed. On the right, an agent: you add pods, but each pod sits at three percent CPU, waiting on the LLM. The LLM API has a fixed rate limit — a hundred thousand tokens per minute per API key. Three pods hitting the same rate limit gives you three times the waiting, not three times the throughput. Now, to be precise: below the rate limit, more agent pods DO help — they handle more concurrent sessions. The problem is that you hit the rate limit much sooner than you'd hit a CPU ceiling. Monday morning, two hundred tickets come in, you burn through your TPM in under three minutes. At that point, ten pods or one pod — same throughput. That's why the answer isn't 'scale agent pods' — it's 'scale the inference layer': more API keys, more providers behind a gateway, or more GPU pods if you self-host.
-
----
-## Slide 11: The 8 questions you already know
+## Slide 7: Story 1 — Cost Runaway
 
 ### Slide Content
 (Section divider)
-Same questions. Applied to our ticket agent.
+**Tuesday, 2 a.m.**
+"Why is our bill 4x this month?"
 
 ### Notes
-This is the spine of the talk. I'm going to go through eight questions — the same questions you'd ask about any new workload landing on your cluster. About one minute per question. The comparison is the thing — you already know the left column, the microservice answer. I'm teaching you the right column, the agent answer.
+First story. This is the "Tuesday at 2am" pattern. Each story follows the same arc: status quo, where it breaks, the domain-specific gap, the tailored solution, and the concrete delta. Three stories, three minutes each. By the end, the audience should viscerally feel why a gateway is needed.
 
 ---
-## Slide 12: Q1 — What's a request doing?
+## Slide 8: Cost Runaway — Status Quo to Break
 
 ### Slide Content
-- **Microservice:** HTTP in → code path → response in 200ms
-- **Our agent:** One ticket = a 4-sec session with 4 LLM calls. Connection held open.
-- **Your metric:** not RPS. Concurrent active sessions.
+- **Status quo:** App calls OpenAI directly. Finance reconciles monthly from the provider dashboard.
+- **Then:** A developer in team-beta ships a RAG pipeline that retries on every partial failure. No per-team attribution exists.
+- **Result:** "Why is our bill 4x this month?" Nobody knows which team, which app, which model.
 
 ### Notes
-If fifty tickets come in at once, you have fifty sessions, each holding resources for about four seconds. That's your saturation signal. Not requests per second — concurrent active sessions. A session is not a request. It's a long-lived stateful thing that fans out to multiple downstream calls.
+This is reality for most teams. The app has the provider API key directly. Maybe it's in a K8s Secret, maybe it's in a .env file. Finance gets the bill at the end of the month from the OpenAI or Anthropic dashboard. There's one API key for the whole org, or maybe one per environment. When the bill quadruples, there's no way to attribute cost to a team, a service, or a feature. The developer in team-beta didn't do anything malicious — they just built a RAG pipeline that retries aggressively, and each retry processes a large document.
 
 ---
-## Slide 12: Q2 — Where's the bottleneck?
+## Slide 9: Cost Runaway — Gap to Delta
 
 ### Slide Content
-- **Microservice:** Profile → it's your DB, your CPU, your memory.
-- **Our agent:** It's the LLM. Always. 80% of wall-clock is waiting for model response.
-- **Action:** Profile ONE ticket end-to-end. LLM is the wall.
+- **Gap:** HTTP metrics see 2,400 requests. The bill says $4,200. No way to map one to the other.
+- **With gateway:** Real-time spend by team/key/model. Hard caps enforced at request time. Token-aware routing — cheap model for cheap queries, expensive model for hard ones.
+- **Delta:**
+
+```
+WITHOUT: Runaway agent runs all month. Bill: $3,000 overspend.
+WITH:    team-beta hits $50/day cap at 11am. Returns 429.
+         Total damage: $50, not $3,000.
+```
 
 ### Notes
-NVIDIA published this exact finding with their AI-Q research agent. First thing they profiled, first thing they found: the model inference call dominates everything. Don't optimize anything else first. Profile one ticket end-to-end. You'll see: LLM call latency is eighty percent or more of total wall-clock time.
+The gap is that HTTP-level metrics count requests and bytes, not tokens and dollars. Nginx logged 2,400 requests. The provider billed $4,200. You cannot map one to the other because a single request can cost anywhere from a fraction of a cent to several dollars depending on the token count. With a gateway like LiteLLM, every request is tagged with the virtual key that made it, the model it used, the token count, and the computed cost. Hard budget caps are enforced at request time — the gateway checks the key's remaining budget BEFORE forwarding to the provider. Token-aware routing means you can automatically route cheap classification queries to gpt-4o-mini at $0.15/1M tokens and reserve claude-opus-4-8 at $15/1M tokens for complex reasoning — without each app team building their own routing logic ad-hoc. The delta is real: $50 of controlled damage versus $3,000 of surprise.
 
 ---
-## Slide 13: Q3 — What do I autoscale on?
+## Slide 10: Story 2 — Leaked Credential
 
 ### Slide Content
-- **Microservice:** CPU → HPA. Queue depth → KEDA.
-- **Agent has two tiers:**
-  - Agent pods → concurrent sessions (KEDA HTTP scaler)
-  - Inference pods → `vllm:num_requests_waiting` (KEDA Prometheus)
-- CPU is meaningless for both.
+(Section divider)
+**Tuesday, 2 a.m.**
+"Someone pushed our API key to a public repo."
 
 ### Notes
-Two ScaledObjects. Two different signals. The agent tier scales when too many sessions are in-flight — use KEDA's HTTP scaler or a custom metric. The inference tier scales when the model's request queue is backing up — that's the vllm:num_requests_waiting metric via KEDA's Prometheus scaler. CPU is meaningless for both tiers. This is Demo 1.
+Second story. Same pattern. This one is about credential isolation and blast radius reduction.
 
 ---
-## Slide 14: Q4 — What's the cost model?
+## Slide 11: Leaked Credential — Status Quo to Break
 
 ### Slide Content
-- **Microservice:** Predictable. Linear with traffic.
-- **Our agent:** Simple ticket = ~$0.02. With 50-page runbook = ~$0.33.
-- Same endpoint. ~15x cost difference.
-- **Action:** LLM gateway with per-team budget caps.
+- **Status quo:** Each pod has a K8s Secret with `OPENAI_API_KEY=sk-proj-...`. The key has full org-level access.
+- **Then:** Developer accidentally pushes `.env` to a public repo. Statistically inevitable.
+- **Within hours:** Crypto miners are running prompts on your OpenAI account.
 
 ### Notes
-Token spend is like network egress. You meter it, you budget it, you throttle it. At Sonnet pricing, a simple ticket costs about two cents. A ticket with a pasted runbook costs about thirty-three cents. Same endpoint, fifteen to twenty X cost difference depending on input size. Without a gateway, one careless user pasting large documents can burn through your daily budget in an afternoon. Anthropic published that multi-agent runs use fifteen times the tokens of a single chat call. Our ticket agent is simple — imagine a multi-agent research system.
+This is statistically inevitable. GitGuardian's 2024 report found that API keys are the most common secret leaked to public repositories. The OpenAI key in your K8s Secret has full org-level access — all models, no budget limit, no audit trail at the provider level. When it leaks, the attacker has the same access as your entire organization. They can run any model, spend any amount, and you won't know until the bill arrives or the provider rate-limits you.
 
 ---
-## Slide 15: Q5 — Are retries safe?
+## Slide 12: Leaked Credential — Gap to Delta
 
 ### Slide Content
-- **Microservice:** Idempotency keys. You designed for this.
-- **Our agent:** First run suggests "restart payments." Retry: LLM picks DIFFERENT action.
-- **Action:** Idempotency at the tool layer. Not the request layer.
+- **Gap:** K8s RBAC governs who can `get` the Secret. It does NOT bound what the key can do once leaked.
+- **With gateway:** Pods get virtual keys (`vkey-team-alpha`). Real provider key lives only in gateway config.
+- It's IAM for `llm:Invoke` — scope models, budget, rate limits per key.
+- **Delta:**
+
+```
+WITHOUT: Leaked key = unlimited access to your entire provider account.
+WITH:    Leaked virtual key = $100/day cap, one team's model allowlist,
+         full audit trail, revocable in one API call.
+```
 
 ### Notes
-The LLM is non-deterministic. Same input, different output. If a tool does something mutating — creates a ticket, sends a message, assigns someone — that tool needs an idempotency key. Read-only tools are safe to retry. Code-review your tools the same way you'd review a database migration.
+K8s RBAC is about who can READ the secret. It says nothing about what the secret CAN DO once it's been read — or leaked. A leaked OpenAI key has no budget limit, no model restriction, and no audit trail at the provider level. With virtual keys, the real provider key lives only inside the gateway's config or a secret manager. Pods never see it. Each team gets a scoped virtual key that's limited to specific models, has a daily budget cap, and produces a full audit trail. If it leaks, you revoke it with one API call. Blast radius: one team's daily budget instead of your entire account. Think of it as IAM for LLM access: "This SA can llm:invoke claude-opus-4-8 and llm:invoke gpt-4o-mini, with a $50/day cap on the first, only via /chat/completions, only against approved MCP tools."
 
 ---
-## Slide 16: Q6 — Where does state live?
+## Slide 13: Story 3 — Silent Agent Failure
 
 ### Slide Content
-- **Microservice:** Postgres. Redis. You chose it.
-- **Our agent:** Conversation history, KV cache, agent scratchpad, vector DB.
-- Pod restarts mid-ticket → session is gone.
-- **Action:** Externalize state to Redis from day one.
+(Section divider)
+**Tuesday, 2 a.m.**
+"The chatbot quoted a wrong product price. When did this start?"
 
 ### Notes
-The orchestrator's default in-memory state will lose your session on restart. Externalize from day one. Also: configure prompt caching with a long TTL. Anthropic supports one hour versus the default five minutes. ProjectDiscovery went from ten percent to eighty-four percent cache hits. Up to fifty-nine percent cost reduction overall. That's not a nice-to-have, that's a must.
+Third story. This is the observability gap — the one that burns the most engineering hours because you don't even know something is wrong until a user complains.
 
 ---
-## Slide 17: Q7 — Deploy and rollback?
+## Slide 14: Silent Agent Failure — Status Quo to Break
 
 ### Slide Content
-- **Microservice:** Your code changes → behavior changes.
-- **Our agent:** Behavior changes when ANY of these change:
-  1. Your code
-  2. The system prompt
-  3. The model version (provider silently updates)
-- **Action:** Pin model versions. Treat prompts as code.
+- **Status quo:** App logs in Loki. HTTP traces in Datadog APM. Provider dashboard for token usage.
+- **Then:** User complains chatbot quoted wrong product price.
+- **You have:**
+  - Application logs: request/response logged
+  - APM: 6x HTTP 200 to `api.openai.com`, 7.4s total
+  - Provider dashboard: token usage was up
+- **You don't have:** which prompts were sent, which tool calls fired, which retrieved documents went in.
+- **4 hours of forensics.**
 
 ### Notes
-Never use 'claude-sonnet-latest'. Pin it: 'claude-sonnet-4-5-20250929'. Version the system prompt in git. If the provider pushes a new model version and your agent starts giving worse summaries, you need to be able to roll back to the previous model version. Treat the prompt like code — diff it, review it, ship it through CI.
+This is the observability gap that burns engineers. Your APM shows six HTTP 200 responses to the provider. Great, no errors. Your application logs show the user's question and the agent's response. Great, the response was wrong. But you have no visibility into what happened BETWEEN the question and the answer. Which prompts were constructed? Which tools were called? What data did the RAG retrieval return? Was the product catalog tool called, and did it return stale data? You're reconstructing the agent's reasoning from HTTP status codes. It takes four hours because you're correlating logs across three different systems, none of which understand that these six requests were one logical conversation.
 
 ---
-## Slide 18: Q8 — Protecting downstream?
+## Slide 15: Silent Agent Failure — Gap to Delta
 
 ### Slide Content
-- **Microservice:** Rate limits, circuit breakers. Solved.
-- **Our agent:** LLM decides "check all incidents." Fires `list_recent_incidents` 200× in a loop.
-- **Action:** Per-session tool-call cap. Tool-level timeout.
-- The agent is a careless intern with API access.
+- **Gap:** HTTP monitoring sees status codes and bytes. Can't see prompts, completions, tool I/O, or session boundaries.
+- **With gateway + Langfuse:** Search by `user_id`, see session as one trace.
+  - 4 LLM calls with full prompts/responses
+  - Tool call to `product-catalog` MCP that returned stale price
+  - Cost: $0.018, latency: 7.4s, model: `claude-opus-4-8`
+  - Cache hit rate: 60%, LLM-as-judge eval score: 0.3 flagging regression
+- **Delta:** 4 hours of forensics → 10 minutes of trace inspection.
 
 ### Notes
-ProjectDiscovery's production agent averages twenty-six steps and forty tool calls per task. That's your downstream load multiplier from a SINGLE user request. Now multiply by five hundred users. A per-session tool-call cap and tool-level timeouts are not optional. Think of it this way: the agent is a careless intern with API access. Protect your services accordingly.
+Langfuse is an open-source LLM observability platform. When wired through the gateway, every LLM call is automatically traced — no instrumentation code in your app. You search by user ID, find the session, click in, and see the full conversation: every prompt, every completion, every tool call with its input and output, the cost per call, the model version, the latency breakdown. In this case, you'd immediately see that the product-catalog MCP tool returned a stale price, trace it to a caching issue in the tool, and fix it. The bad case becomes a regression test in your eval dataset. Four hours of forensics becomes ten minutes of trace inspection. Langfuse also supports LLM-as-judge evaluation scores — you can set up automated quality checks that flag regressions before users complain. The root cause is found, and the bad row is saved as an eval case for future regression testing.
 
 ---
-## Slide 19: The 5 resources an agent consumes
+## Slide 16: What is the gateway, mechanically
+
+### Slide Content
+Three primitives:
+
+1. **Virtual keys** — IAM for `llm:Invoke`. Each key scopes: which models, what budget ($), what rate limits (TPM/RPM). Revocable in one call.
+2. **Chokepoint** — All LLM/MCP traffic flows through one service. Capture cost, latency, and content without per-app instrumentation.
+3. **Normalized event stream** — Cross-provider payload normalization. Cost calculation on every event. Session threading via `litellm_session_id` + `traceparent`.
+
+### Notes
+Three primitives, that's it. Virtual keys are IAM for LLM access — the same concept as IAM roles for cloud resources, but scoped to models, budgets, and rate limits instead of S3 buckets and EC2 instances. The chokepoint pattern is the same as forcing all egress traffic through a proxy — but for LLM calls. Because everything flows through one service, you get observability for free. App teams emit zero instrumentation code. The normalized event stream is what makes the gateway useful for observability backends like Langfuse — it translates provider-specific response formats into a standard schema with token counts, cost, model version, and session IDs attached. Presidio is an open-source PII detection engine from Microsoft that can be added as a guardrail layer — it scans prompts before they leave your network and redacts sensitive data like SSNs, credit card numbers, and email addresses. It's composable with the gateway but sits at a different layer.
+
+---
+## Slide 17: Architecture — Block diagram
 
 ### Slide Content
 
-| Resource | Example | Scale with |
+```
+┌─────────────────────────────────────────────────┐
+│ K8s cluster (multi-tenant)                      │
+│                                                 │
+│  ns:team-alpha           ns:team-beta           │
+│  ┌──────────────┐       ┌──────────────┐        │
+│  │ agent-app    │       │ rag-pipeline │        │
+│  │ vkey-A       │       │ vkey-B       │        │
+│  │ BASE_URL=    │       │ BASE_URL=    │        │
+│  │ litellm.svc  │       │ litellm.svc  │        │
+│  └──────┬───────┘       └──────┬───────┘        │
+│         └──────────┬───────────┘                │
+│                    ↓                            │
+│        Service: litellm (ClusterIP:4000)        │
+│        ┌──────────┴──────────┐                  │
+│        ↓                     ↓                  │
+│   LiteLLM pod           LiteLLM pod             │
+│   - vkey auth           - vkey auth             │
+│   - budget check        - budget check          │
+│   - PII guard           - PII guard             │
+│   - route to model      - route to model        │
+│   - log + trace         - log + trace           │
+│                                                 │
+│   ┌─────────────────────────────────┐           │
+│   │  In-cluster data tier           │           │
+│   │  Postgres → keys, spend, config │           │
+│   │  Redis → rate limit state       │           │
+│   │  Langfuse → async traces (HTTP) │           │
+│   └─────────────────────────────────┘           │
+│                                                 │
+│        ═══ EGRESS BOUNDARY ═══                  │
+│                    │                            │
+└────────────────────┼────────────────────────────┘
+          ┌──────────┼──────────┐
+          ↓          ↓          ↓
+      Anthropic   Azure OAI   Bedrock
+      (HTTPS)     (HTTPS)     (HTTPS)
+```
+
+### Notes
+This is the production architecture. Multi-tenant K8s cluster. Each team's namespace has agent apps that point their OPENAI_BASE_URL at the LiteLLM service — a ClusterIP on port 4000. They never see the real provider keys. The LiteLLM pods handle virtual key authentication, budget checks, model routing, and trace emission. Behind the pods sits the data tier: Postgres for persistent state (keys, spend tracking, config), Redis for distributed rate limiting, and Langfuse for async trace ingestion. All provider traffic exits through the egress boundary — this is where network policies and egress gateways can enforce which external endpoints are reachable. The real provider API keys live in the LiteLLM config, sourced from a secret manager. If a virtual key leaks, revoke it. The provider keys never leave the cluster.
+
+---
+## Slide 18: Architecture — Sequence diagram
+
+### Slide Content
+One request lifecycle:
+
+```
+Agent App            LiteLLM Gateway         Provider (Anthropic)    Langfuse
+    │                      │                        │                   │
+    │── POST /chat/completions ──▶                  │                   │
+    │   (vkey-team-alpha)  │                        │                   │
+    │                      │── auth: validate vkey  │                   │
+    │                      │── budget: check $50 cap│                   │
+    │                      │── route: pick model    │                   │
+    │                      │                        │                   │
+    │                      │── POST /messages ──────▶                   │
+    │                      │                        │── inference ──    │
+    │                      │◀── 200 + usage ────────│                   │
+    │                      │                        │                   │
+    │                      │── async: trace + cost ─────────────────────▶
+    │                      │                        │                   │
+    │◀── 200 + usage ──────│                        │                   │
+    │                      │                        │                   │
+```
+
+### Notes
+One request, step by step. The agent app sends a standard OpenAI-compatible request with a virtual key. The gateway validates the key, checks the remaining budget against the daily cap, picks the right model based on the routing config (primary provider, or fallback if primary is down). It translates the request to the provider's native API — Anthropic uses /messages, not /chat/completions. The provider returns the response with token usage. The gateway asynchronously fans out the trace to Langfuse — this is non-blocking, it doesn't add latency to the response path. Finally, the gateway returns the response to the agent with usage metadata attached. The agent app doesn't know which provider served the request, doesn't know the real API key, and didn't have to write any observability code.
+
+---
+## Slide 19: Demo
+
+### Slide Content
+(Section divider)
+**Let's break all three.**
+
+- Docker Compose: LiteLLM + Langfuse + Redis + Postgres
+- Two virtual keys: team-alpha ($50/day), team-beta ($5/day)
+- One agent loop that triggers cost, credential, and observability scenarios
+
+### Notes
+Single unified demo. Everything runs on Docker Compose — no K8s, no GPU, runs on any laptop. The narrative thread: we create two teams with different budgets, run the agent until the cheap team blows its budget, then flip to Langfuse to inspect what happened. One demo, three payoffs. Act 1 (Cost): run agent with team-beta key, watch spend climb, hit BudgetExceeded. Act 2 (Credentials): show that the virtual key is all that's in the env — the real Anthropic key lives only in the gateway config. Show the audit log. The LiteLLM admin UI has per-session views — you can see exactly which virtual key made which calls, and the spend per key in real time. Act 3 (Observability): open Langfuse, find the session trace, see full prompts, tool calls, per-call cost, model version. The "four hours to ten minutes" delta.
+
+---
+## Slide 20: When NOT to use
+
+### Slide Content
+- **Single app, single model, single developer.** Just call the API directly. The gateway adds operational overhead.
+- **TCO is real.** Postgres HA, Redis, Langfuse infra, upgrades, security patches. Don't underestimate. There's a reason managed services exist.
+- **All-in on one cloud?** Bedrock + AgentCore (AWS) or Vertex AI (GCP) might give you 80% of this with zero ops.
+- **Already on Kong / Apigee?** Their AI plugins may be enough. Don't add another proxy if you can extend what you have.
+
+### Notes
+Thirty seconds of honesty buys enormous credibility. An AI gateway is overhead. If you have one app, one model, one developer, just call the API directly. The operational cost of running Postgres HA, Redis, Langfuse, and keeping LiteLLM upgraded is not zero — production-grade setup and infra management is a hard problem. There's a reason managed services like Portkey exist. And if you're already all-in on AWS, Bedrock with AgentCore gives you routing, budgets, and observability through IAM and CloudWatch with zero self-hosted infra. Same for GCP with Vertex AI — cleanest IAM story, narrowest model catalog. If you already live in Kong or Apigee, their AI gateway plugins are the path of least resistance. The self-hosted OSS stack (LiteLLM + Langfuse + Presidio, eventually with agentgateway in front) gives you maximum flexibility but maximum ops burden. The gateway makes sense when you have multiple teams, multiple models, multiple providers, and you need the control plane that comes with centralization. That's the inflection point.
+
+---
+## Slide 21: Landscape + composable stack
+
+### Slide Content
+
+| Tool | Sweet spot | Weakness |
 |---|---|---|
-| Tokens | ~4K tokens/ticket | Budget caps, caching |
-| GPU VRAM | KV cache: ~0.3MB/token (GQA) | More replicas, PagedAttention |
-| Sessions | 50 concurrent tickets | More agent pods |
-| Tool fan-out | 3 calls × 200 tickets = 600 | Downstream rate limits |
-| Context window | System prompt + ticket + hits | Summarization, chunking |
+| **LiteLLM** | Self-hosted, 100+ providers, MCP native | Python perf ceiling, no built-in guardrails |
+| **Portkey** | Managed prod, guardrails, PII redaction | Less provider breadth |
+| **Helicone** | OSS, Rust, observability-first | Gateway features thinner |
+| **agentgateway** | Envoy-lineage, multi-protocol (MCP, A2A) | Young (~1yr), no app-level semantics |
+| **Kong AI Gateway** | Already-Kong shops, line-rate perf | Heavy if not on Kong; AI is bolted on |
+| **Cloudflare AI GW** | Zero-ops caching/metrics for Cloudflare shops | Not self-hostable, less governance depth |
+| **Bedrock + AgentCore** | AWS-native, IAM-everything | Locks into Bedrock model catalog |
+| **Vercel AI Gateway** | Vercel/Next.js apps | App-platform-specific |
 
-### Notes
-Each of these maps to a familiar DevOps concept. Tokens are network egress — metered, budgeted, throttled. VRAM is memory — but it scales non-linearly with batch size. Sessions are connections. Tool fan-out is downstream RPS. Context window is per-process memory with a hard ceiling. Five resources, each with a metric and a knob. If you remember nothing else from the resource model, remember this mapping.
+**The composable stack:**
 
-**KV cache explained:** During autoregressive generation, the model produces tokens one at a time. At each step, the attention mechanism needs the Key and Value tensors from all previous tokens. Without caching, you'd recompute these for every prior token on every new generation step — O(n²) redundant work. The KV cache stores the K and V projections from each layer for all previously generated tokens, so each forward pass only computes K/V for the new token and appends it to the cache. For infra, this matters because: (1) KV cache dominates GPU memory for long sequences — tens of GB per request on a 70B model; (2) more concurrent requests = more KV caches in VRAM = less room for batch size, which is the core tension KEDA/vLLM autoscaling manages; (3) PagedAttention (vLLM) treats KV cache like virtual memory pages to reduce fragmentation; (4) prefix caching lets shared system prompts share KV cache entries across requests. The vLLM metric `gpu_cache_usage_perc` is often a better autoscaling signal than raw QPS because it reflects actual memory pressure.
-
----
-## Slide 20: The token math
-
-### Slide Content
-- Simple ticket: 4K tokens × $3/MTok = ~$0.02
-- With pasted runbook: 100K tokens = ~$0.33
-- 500 users × 10 tickets/day = ~$100/day
-- One bad day with long tickets: $800+
-- Prompt caching drops this up to 90%.
-- The system prompt (2K tokens) is the same every call.
-
-### Notes
-Let's do the math at current Claude Sonnet pricing — three dollars per million input tokens, fifteen dollars per million output tokens. A simple ticket with four thousand input tokens and five hundred output tokens costs about two cents. A ticket where someone pasted a fifty-page runbook — a hundred thousand input tokens — costs about thirty-three cents. That's roughly a fifteen to twenty X cost difference from the same endpoint. Five hundred users at ten tickets a day, mostly simple, that's about a hundred dollars a day. One bad day where people paste long documents, you're looking at eight hundred plus. Prompt caching can cut input token costs by up to ninety percent. The system prompt doesn't change between calls — that's the easiest cache win in the stack.
-
----
-## Slide 21: Two worlds — Self-hosted vs PaaS
-
-### Slide Content
-
-| | Self-hosted (vLLM, KAITO) | PaaS (Anthropic, Azure) |
+| Layer | Concern | Tool |
 |---|---|---|
-| Who runs model? | You. On your GPUs. | The provider. |
-| Bottleneck | GPU queue depth | Provider rate limits |
-| Scale inference | Add GPU pods | More quotas / providers |
-| You control | Everything | Nothing below the API |
-
-Most teams start with PaaS.
+| Edge proxy | mTLS, L4 policy, multi-protocol | Service mesh / agentgateway |
+| App gateway | LLM routing, virtual keys, budgets | LiteLLM / Portkey / Kong AI |
+| Guardrail | PII redaction, jailbreak detection | Portkey, Lakera, Protect AI, Presidio |
+| Observability | Traces, evals, prompt versioning | Langfuse / Helicone / Arize / LangSmith |
+| Tool surface | MCP + A2A routing and governance | agentgateway, LiteLLM MCP gateway |
 
 ### Notes
-This is the split. If you self-host, you control the inference layer — Demo 1 shows that. If you use PaaS, and most of you will, the inference layer is the provider's problem. YOUR problem is rate limits, cost, and failover. Demo 2 shows that. Most teams should start with PaaS plus a gateway, and only self-host when there's a clear reason — regulated data, fine-tuned model, or sustained inference volume where GPU TCO beats per-token pricing.
+This is not a "pick one" situation. These layers compose — they don't replace each other. A mature stack often has all three-to-five layers. agentgateway at the edge for protocol-level routing and mTLS. LiteLLM or Portkey in the middle for application-level model routing, virtual keys, and budgets. Langfuse, Helicone, Arize Phoenix, or LangSmith at the observability layer for traces, evals, and prompt versioning. Helicone does double duty — it functions as both a lightweight gateway and an observability layer. Portkey is a managed alternative to LiteLLM that includes built-in guardrails and PII redaction — good if you don't want to self-host. Kong AI Gateway or Apigee is the right choice if you already run those and want to add AI capabilities to your existing API management. Cloudflare AI Gateway is zero-ops but not self-hostable — only works if you're already on Cloudflare. Presidio (Microsoft open-source) can be added as a guardrail layer for PII redaction at any point in the stack. MCP federation — the ability to route and govern tool calls across multiple MCP servers — is supported by LiteLLM natively, making it the application gateway for both LLM and tool traffic. The "tool surface" row is important: as agents call more external tools via MCP and delegate to other agents via A2A, the gateway needs to govern those calls too — not just LLM completions.
 
 ---
-## Slide 22: PaaS terminology
+## Slide 22: Try it
 
 ### Slide Content
 
-| Term | What it means | Our ticket agent |
-|---|---|---|
-| TPM | Tokens Per Minute — throughput ceiling | 800K TPM needed |
-| RPM | Requests Per Minute — concurrency ceiling | 800 RPM needed |
-| 429 | Too Many Requests — you hit the limit | Tickets fail. Timeouts. |
-| TTFT | Time To First Token | Agent's perceived latency |
-
-### Notes
-These are the numbers you need to understand. Two hundred tickets times four thousand tokens each gives you eight hundred thousand tokens per minute needed. Two hundred tickets times four LLM calls each is eight hundred requests per minute. If your API key's limit is lower than that, you're going to hit 429s. And when you do, tickets start failing, users see timeouts, and your agent looks broken even though your pods are perfectly healthy.
-
----
-## Slide 23: What a 429 looks like
-
-### Slide Content
-- Monday morning. 200 tickets. 800 LLM calls/min.
-- Your API key: 100K TPM limit.
-
-```
-08:01  200 tickets arrive. Agent starts processing.
-08:02  TPM: 98K/100K. Requests queuing.
-08:03  429 - "Rate limit exceeded. Retry after 12s."
-08:04  Backlog: 140 tickets. Users see timeouts.
-08:06  Requests trickle through. 6-min delay.
+```bash
+git clone https://github.com/avivka/scaling-ai-agents-techgym
+cd demo-agenticai-gateway
+cp env.example .env   # add your API keys
+make up               # LiteLLM + Langfuse + Redis + Postgres
+make keys             # create virtual keys with budgets
+make demo             # run the agent loop
+make bust-budget KEY=<beta-key>   # trigger BudgetExceeded
 ```
 
-The agent equivalent of "pods can't schedule — no CPU available."
+- LiteLLM admin: http://localhost:4000
+- Langfuse traces: http://localhost:3000
 
 ### Notes
-This is what it actually looks like. Eight oh one, tickets arrive. Eight oh two, you're at ninety-eight percent of your TPM limit. Eight oh three, you hit the wall — 429, rate limit exceeded, retry after twelve seconds. By eight oh four, you have a hundred and forty tickets in the backlog. Users are seeing six-minute delays. This is the agent equivalent of 'pods can't schedule, no CPU available.' Except your monitoring shows everything is green.
+The repo is public. Clone it, add your API keys, run make up. You'll have a working AI gateway stack on your laptop. LiteLLM admin UI on port 4000 shows your virtual keys, spend tracking, model routing, and per-session views — you can see exactly which key called which model at what cost. Langfuse on port 3000 shows full traces with prompts, completions, tool calls, and cost per call. The Makefile has targets for each demo scenario. Start with make demo to see the basic flow, then make bust-budget to trigger the BudgetExceeded response. A great talk without a starting point gets nods; a mediocre talk with a git clone everyone tries that night gets adopted. If you only do one thing past the slides, make it the repo. Try it tonight.
 
 ---
-## Slide 24: The LLM gateway
+## Slide 23: Closing
 
 ### Slide Content
-- Sits between your agent and the providers.
-- Same concept as API gateway — but for LLM traffic.
-- Routes across multiple API keys (load balance)
-- Fails over between providers (Anthropic → Azure)
-- Caches repeated prompts (reduce token cost)
-- Enforces budgets per team (prevent bill explosion)
-- Retries with backoff on 429s (transparent)
-- Total capacity: 500K TPM instead of 100K.
+- Your existing proxy can't see tokens, cost, or sessions.
+- Now you know what can.
+- Questions?
 
 ### Notes
-Think of it as nginx or envoy for LLM calls. Your agent code points at one endpoint. The gateway handles the rest — routing, failover, caching, budgets, retries. The agent doesn't know or care which provider actually served the request. With five API keys across three providers, you go from a hundred thousand TPM to five hundred thousand. That's your scaling lever in the PaaS world.
-
----
-## Slide 25: Making it cloud-agnostic
-
-### Slide Content
-- One endpoint. Any backend. No SDK rewrites.
-
-```python
-# Your agent code - never changes
-client = OpenAI(
-    base_url="http://llm-gateway:4000/v1",
-    api_key="team-platform-eng-key",
-)
-response = client.chat.completions.create(
-    model="smart-model",  # alias - gateway resolves
-    messages=[...]
-)
-```
-
-Behind the gateway: Anthropic, Azure, Bedrock, vLLM — doesn't matter.
-
-### Notes
-This is the same pattern as abstracting your database behind an ORM, or your cloud behind Terraform. One interface, multiple backends. Your agent code calls one endpoint. Behind the gateway: Anthropic, Azure, Bedrock, your own vLLM — doesn't matter. When you want to switch models or add a new provider, it's a config change in the gateway, not a code change in your agent.
-
----
-## Slide 26: PaaS scaling — the full picture
-
-### Slide Content
-
-| Problem | Solution |
-|---|---|
-| Rate limits (429) | Multi-key + multi-provider behind gateway |
-| Bill explosion | Per-team TPM caps + budget limits |
-| Single provider failure | Automatic failover chain |
-| Repeated prefix costs | Prompt caching (system prompt is static) |
-| Vendor lock-in | OpenAI-compatible interface — swap in config |
-
-All of this is config, not code.
-
-### Notes
-This is the 'do this Monday' slide for PaaS users. You don't need GPUs, you don't need KEDA, you don't need Prometheus. You need a gateway with these five capabilities configured. Rate limits, budget caps, failover, caching, and a standard interface. All of this is config, not code. Thirty lines of YAML.
-
----
-## Slide 27: Demo 1 — Scaling inference
-
-### Slide Content
-- **Path A — Self-hosted (vLLM + KEDA):**
-  Scale on `num_requests_waiting`. KEDA adds GPU pods.
-- **Path B — PaaS (Gateway + multi-provider):**
-  Distribute across keys/providers. Gateway handles 429s.
-- Same concept: detect saturation → add capacity.
-
-```yaml
-triggers:
-  - type: external
-    metadata:
-      metricName: vllm:num_requests_waiting
-      targetValue: "10"
-```
-
-### Notes
-Let me show you what this looks like in practice. In the demo you'll see: one vLLM pod running Phi-4-mini on a single A100. CPU is at six percent. GPU is at a hundred. I run a load script — fifty concurrent requests. Watch num_requests_waiting climb to fifty-eight. KEDA fires a second pod, then a third. Queue drains. Latency drops. When I cut traffic, KEDA's three-hundred-second scale-down stabilization holds the replicas. This is NOT a bug — loading a model from storage takes thirty to ninety seconds. The cooldown protects against thrashing.
-
----
-## Slide 28: Quality & monitoring
-
-### Slide Content
-- **Klarna 2024:** 2.3M conversations/month. Metrics looked great.
-- **Klarna 2025:** Walk-back. "Resolved" ≠ "resolved well."
-
-| Tier | What it tells you |
-|---|---|
-| Engine | Is the LLM keeping up? (queue, TTFT, cache) |
-| Application | Is the agent completing tasks? (sessions, duration) |
-| Cost | Am I overspending? (tokens/session, $/session) |
-| Quality | Is the agent giving GOOD answers? (eval score) |
-
-Most teams instrument tiers 1-3. Klarna skipped 4.
-
-### Notes
-Klarna's story is the cautionary tale. In 2024, their agent handled two point three million conversations a month. Looked great on metrics. In 2025, they walked it back. Customers complained about quality. 'Resolved' didn't mean 'resolved well.' They had metrics on throughput. They had no metrics on quality. The lesson: the infra held. The scaling worked. The SLO was wrong. They optimized for 'percent resolved without escalation' and missed the thing that mattered. Build the eval harness before you build the second agent. Most teams instrument tiers one through three — engine, application, cost. Klarna skipped tier four — quality. That's what bit them.
-
----
-## Slide 29: Demo 2 — LiteLLM Gateway
-
-### Slide Content
-- The "do this Monday" move. One config file:
-- Prompt caching (up to 90% cost reduction)
-- Per-team budget caps ($5/team/month)
-- Auto-failover (Anthropic → Azure OpenAI)
-- Spend dashboard (who's burning tokens?)
-
-```yaml
-litellm_settings:
-  cache: true
-  fallbacks:
-    - claude-sonnet: ["azure-gpt4o-fallback"]
-```
-
-### Notes
-This is the demo I want you to replicate on Monday. In the demo you'll see: a small Python agent calling Claude Sonnet via LiteLLM. One endpoint. No Anthropic SDK, no Bedrock SDK. Same OpenAI-compatible API. Run the agent five times. First call: full cost. Calls two through five: eighty percent cheaper, because the system prompt and tool definitions haven't changed — prompt caching kicks in. Then I cut Anthropic's API. The next request routes to Azure OpenAI automatically. The agent doesn't notice. Finally, a tenant blows past their five-dollar budget. The proxy returns BudgetExceeded BEFORE it ever hits Anthropic. Cost control without writing application code. No GPU needed. Works with any provider. Thirty lines of YAML.
-
----
-## Slide 30: The Monday checklist
-
-### Slide Content
-- **Today:**
-  1. Find your CPU HPA on anything calling an LLM. It's lying to you.
-  2. Stand up an LLM gateway. Set a budget cap.
-- **This week:**
-  3. Profile one agent run end-to-end. Find the real bottleneck.
-  4. Build a 20-prompt eval harness. Track quality over time.
-  5. Instrument with OpenTelemetry GenAI conventions.
-
-### Notes
-I'm going to read this slowly because people are going to photograph it. Today: find every CPU or memory HPA on a workload that talks to an LLM. It's lying to you. Today: stand up an LLM gateway, even a single instance. Set a budget cap. This week: profile one realistic agent run end-to-end. You'll find the bottleneck — spoiler, it's the LLM. This week: build a twenty-prompt offline eval harness. The Klarna lesson — you can't detect quality regressions without it. This week: instrument with OpenTelemetry GenAI semantic conventions. Pick a backend. Don't go to prod blind.
-
----
-## Slide 31: The takeaway
-
-### Slide Content
-- You already know how to scale workloads.
-- An agent is a workload with:
-  - A slow, expensive, rate-limited dependency (the LLM)
-  - Non-deterministic behavior (same input, different output)
-  - Variable cost per request (10-20x range)
-  - A quality dimension with no automatic metric
-- Same playbook. New column.
-- You're not behind — you just need the mapping.
-
-### Notes
-The repo for both demos is on GitHub. Clone it, run it on your AKS or EKS, and you have a working production-shaped agent platform by end of day. The framework is yours to use Monday morning. You already know how to scale workloads. An agent is a workload with a slow, expensive, rate-limited dependency, non-deterministic behavior, variable cost per request, and a quality dimension with no automatic metric. Same playbook. New column. You're not behind — you just need the mapping. Questions?
+One-line takeaway: your existing proxy can't see tokens, cost, or sessions. Now you know what can — and you have a repo to prove it. Open the floor for Q&A. Expected questions: "How does this work with streaming?" (LiteLLM supports streaming pass-through with token counting on the accumulated response). "What about PII?" (Presidio integration is a guardrail layer — it scans prompts and redacts sensitive data before they leave your network). "How do you handle multi-agent?" (Each agent gets its own virtual key, Langfuse traces can be correlated by session ID across agents, and per-session multi-step agent threading is tagged with litellm_session_id and traceparent). "Performance overhead?" (LiteLLM adds 1-3ms per request — negligible compared to LLM inference latency of 1-15 seconds).

@@ -19,42 +19,45 @@ def create_presentation_from_markdown(markdown_file, template_pptx_file, output_
         if not slide_text.strip():
             continue
 
-        # Extract slide content and notes
-        slide_content_match = re.search(r'### Slide Content:\s*(.*?)(?:### Notes Content:|\Z)', slide_text, re.DOTALL)
+        # Extract slide title from "## Slide N: Title"
+        title_match = re.search(r'## Slide \d+:\s*(.*)', slide_text)
+        slide_title_text = title_match.group(1).strip() if title_match else "Untitled"
+
+        # Extract slide content (supports both "### Slide Content:" and "### Slide Content")
+        slide_content_match = re.search(r'### Slide Content:?\s*(.*?)(?:### Notes(?:\s+Content)?:?|\Z)', slide_text, re.DOTALL)
         slide_content_raw = slide_content_match.group(1).strip() if slide_content_match else ""
 
-        notes_content_match = re.search(r'### Notes Content:\s*(.*)', slide_text, re.DOTALL)
+        # Extract notes (supports both "### Notes Content:" and "### Notes")
+        notes_content_match = re.search(r'### Notes(?:\s+Content)?:?\s*(.*)', slide_text, re.DOTALL)
         notes_content = notes_content_match.group(1).strip() if notes_content_match else ""
 
         slide_layout_index = 0 if len(prs.slides) == 0 else 2 # Use TITLE for first slide, TITLE_AND_BODY for others
         slide_layout = prs.slide_layouts[slide_layout_index]
         slide = prs.slides.add_slide(slide_layout)
-        
+
         content_lines = [line.strip() for line in slide_content_raw.split('\n') if line.strip()]
-        
-        slide_title_text = "Untitled"
-        if content_lines:
-            slide_title_text = content_lines[0].replace('-', '').strip()
-            
-            # Set the title
-            title = slide.shapes.title
-            title.text = slide_title_text
-            
-            # Add content to the body placeholder
-            # Assuming the body placeholder is the second placeholder (index 1) in 'TITLE_AND_BODY' layout
-            if len(slide.placeholders) > 1:
-                body = slide.placeholders[1]
-                tf = body.text_frame
-                tf.clear() # Clear existing text
-                
-                # Add remaining lines as bullet points
-                for line in content_lines[1:]:
-                    p = tf.add_paragraph()
-                    p.text = line.replace('-', '').strip()
-                    p.level = 0 # Main bullet point
-            else:
-                print(f"Warning: No body placeholder found for slide titled: {slide_title_text}. Content might not be added.")
-        
+
+        # Set the title from the ## heading
+        title = slide.shapes.title
+        title.text = slide_title_text
+
+        # Add content to the body placeholder
+        if content_lines and len(slide.placeholders) > 1:
+            body = slide.placeholders[1]
+            tf = body.text_frame
+            tf.clear()
+
+            for line in content_lines:
+                p = tf.add_paragraph()
+                # Strip leading "- " for bullet points
+                clean_line = re.sub(r'^-\s+', '', line)
+                p.text = clean_line
+                p.level = 0
+        elif not content_lines:
+            pass  # Section divider slides may have no bullet content
+        else:
+            print(f"Warning: No body placeholder found for slide titled: {slide_title_text}. Content might not be added.")
+
         # Add notes to the speaker notes
         if notes_content:
             try:

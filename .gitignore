@@ -1,3 +1,4 @@
 .env
 *.pptx
-
+whatsapp-chat/*
+.DS_Store

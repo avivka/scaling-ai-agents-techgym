@@ -1,0 +1,39 @@
+model_list:
+  # Primary: Anthropic Claude Sonnet
+  - model_name: smart-model
+    litellm_params:
+      model: anthropic/claude-sonnet-4-5-20250514
+      api_key: os.environ/ANTHROPIC_API_KEY
+    model_info:
+      id: anthropic-claude-primary
+
+  # Fallback: Azure OpenAI gpt-4o
+  # Uncomment and set AZURE_API_KEY + AZURE_API_BASE in .env
+  # - model_name: smart-model
+  #   litellm_params:
+  #     model: azure/gpt-4o
+  #     api_key: os.environ/AZURE_API_KEY
+  #     api_base: os.environ/AZURE_API_BASE
+  #     api_version: "2024-12-01-preview"
+  #   model_info:
+  #     id: azure-gpt4o-fallback
+
+litellm_settings:
+  # Prompt caching — reduces cost on repeated system prompts
+  cache: true
+  cache_params:
+    type: redis
+    host: redis
+    port: 6379
+
+  # Retry on transient failures
+  num_retries: 2
+  retry_after: 5
+
+  # Observability callbacks
+  success_callback: ["langfuse", "prometheus"]
+  failure_callback: ["langfuse", "prometheus"]
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
